@@ -253,6 +253,9 @@ export interface WebTransportServer {
   stop(): Promise<undefined>;
 }
 
+/** How many sessions the server can take in per turn of the event loop. */
+const ACCEPTS_AT_ONCE = 64;
+
 /**
  * Starts a WebTransport server.
  *
@@ -302,7 +305,9 @@ export async function serve(options: ServeOptions): Promise<WebTransportServer> 
     }
   })();
 
-  const acceptLoop = (async () => {
+  // One accept hands over one session per turn of the event loop. A server whose turns are long lets sessions in too
+  // slowly for a crowd that way: they wait here until their clients give up. Several waiting accepts take as many a turn.
+  const acceptSessions = async () => {
     while (!stopped) {
       let incoming: NativeIncomingSession | null | undefined;
       try {
@@ -327,7 +332,8 @@ export async function serve(options: ServeOptions): Promise<WebTransportServer> 
         }
       })();
     }
-  })();
+  };
+  const acceptLoops = Array.from({ length: ACCEPTS_AT_ONCE }, acceptSessions);
 
   return {
     get port() {
@@ -347,7 +353,7 @@ export async function serve(options: ServeOptions): Promise<WebTransportServer> 
       // aborts releasing a borrow scope it rooted on the JS thread. Awaiting
       // them here is what actually settles those promises, and it is why this
       // returns one rather than being fire and forget.
-      return Promise.all([acceptLoop, errorLoop]).then(() => undefined);
+      return Promise.all([...acceptLoops, errorLoop]).then(() => undefined);
     },
   };
 }
