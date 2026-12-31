@@ -72,6 +72,13 @@ export declare class WebTransportSession {
    */
   sendDatagram(payload: Uint8Array): void
   /**
+   * Queues one datagram for the addon's own threads to send.
+   *
+   * Unlike `sendDatagram`, the JS thread never waits for the connection's
+   * lock. False when too many datagrams wait already.
+   */
+  queueDatagram(payload: Uint8Array): boolean
+  /**
    * Sends several datagrams in one call.
    *
    * A game server pushing tens of thousands of movement datagrams a second
@@ -193,6 +200,20 @@ export declare class WebTransportSession {
   drain(): void
 }
 
+/** The stream writes of one JS context. */
+export declare class WriteQueue {
+  /** `wake` is called when writes have ended; `take` then says which. */
+  constructor(wake: () => unknown)
+  /**
+   * Queues a write. The chunk is copied: JS may change it afterwards. The
+   * caller sends a stream's next write once this one has ended, which is
+   * what keeps a stream's bytes in order.
+   */
+  write(stream: WtSendStream, chunk: Uint8Array, token: number): void
+  /** Takes the writes that ended. */
+  take(): FinishedWrites
+}
+
 /** A bidirectional stream's two halves. */
 export declare class WtBidiStream {
   get writable(): WtSendStream
@@ -265,6 +286,21 @@ export interface CaSignedCert {
 
 /** Opens a WebTransport session. Resolves once the session is established. */
 export declare function connect(url: string, options?: JsClientOptions | undefined | null): Promise<WebTransportSession>
+
+/** A write that did not go through, and why. */
+export interface FailedWrite {
+  token: number
+  message: string
+}
+
+/** The writes that ended since the last time they were taken. */
+export interface FinishedWrites {
+  tokens: Uint32Array
+  failed: Array<FailedWrite>
+}
+
+/** Hands over what is queued. Without it, up to `FLUSH_AT` entries stay. */
+export declare function flushOutbox(): void
 
 /**
  * Mints a throwaway root CA and a server certificate signed by it.

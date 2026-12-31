@@ -18,6 +18,8 @@ use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi::threadsafe_function::ThreadSafeCallContext;
 use napi_derive::napi;
 
+pub mod outbox;
+
 use std::sync::Arc;
 use wt_core::tls::{CertHash, HashAlgorithm};
 use wt_core::{client, server, CloseInfo, Session, State};
@@ -208,6 +210,15 @@ impl WebTransportSession {
             .session
             .send_datagram(payload.as_ref())
             .map_err(to_napi_err)
+    }
+
+    /// Queues one datagram for the addon's own threads to send.
+    ///
+    /// Unlike `sendDatagram`, the JS thread never waits for the connection's
+    /// lock. False when too many datagrams wait already.
+    #[napi]
+    pub fn queue_datagram(&self, payload: Uint8Array) -> bool {
+        outbox::queue_datagram(&self.inner.session, payload.as_ref())
     }
 
     /// Sends several datagrams in one call.

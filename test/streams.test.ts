@@ -243,6 +243,42 @@ describe("BYOB reads", () => {
 });
 
 describe("stream errors", () => {
+  test("a write the peer no longer reads fails with the peer's code, and others go on", async () => {
+    const { wt, session } = await pair();
+    const refused = (await wt.createUnidirectionalStream()).getWriter();
+    const read = (await wt.createUnidirectionalStream()).getWriter();
+    refused.closed.catch(() => {});
+    await refused.write(new Uint8Array([1]));
+    await read.write(new Uint8Array([2]));
+
+    const incoming = session.incomingUnidirectionalStreams.getReader();
+    const streams = [(await incoming.read()).value, (await incoming.read()).value];
+    const readers = streams.map((stream) => stream.getReader());
+    const first = await Promise.all(readers.map((reader) => reader.read()));
+    const at = first.findIndex(({ value }) => value[0] === 1);
+    await readers[at].cancel(77);
+
+    let error: unknown;
+    try {
+      for (let i = 0; i < 200; i++) {
+        await refused.write(new Uint8Array(1000));
+        await Bun.sleep(5);
+      }
+    } catch (err) {
+      error = err;
+    }
+    expect(error).toBeInstanceOf(WebTransportError);
+    expect((error as WebTransportError).streamErrorCode).toBe(77);
+
+    // Many at once, each its own promise, all in order.
+    await Promise.all(Array.from({ length: 300 }, (_, i) => read.write(new Uint8Array([i % 256]))));
+    await read.close();
+    const rest = await readAll({ getReader: () => readers[1 - at] } as any);
+    expect([...rest]).toEqual(Array.from({ length: 300 }, (_, i) => i % 256));
+
+    wt.close();
+  });
+
   test("a reset surfaces as a WebTransportError with the peer's code", async () => {
     const { wt, session } = await pair();
 
@@ -391,7 +427,10 @@ describe("backpressure", () => {
     expect(completed).toBeGreaterThan(0);
     expect(completed).toBeLessThan(200);
 
+    // The abort does not wait for that write: the peer is told at once.
+    const before = performance.now();
     await writer.abort().catch(() => {});
+    expect(performance.now() - before).toBeLessThan(500);
     wt.close();
   });
 });

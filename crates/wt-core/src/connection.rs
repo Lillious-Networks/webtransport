@@ -20,6 +20,14 @@ const EARLY_STREAM_WAIT: Duration = Duration::from_secs(5);
 /// How many streams of one connection may wait for their sessions at a time.
 const MAX_EARLY_STREAMS: usize = 256;
 
+/// Datagram payload waiting to go out on one connection, at most.
+const MAX_WAITING_DATAGRAM_BYTES: usize = 256 * 1024;
+
+/// The send buffer quinn is given. Never filled: quinn also counts 32 bytes of
+/// bookkeeping for each datagram, which this leaves room for even if every one
+/// waiting is a single byte.
+pub(crate) const DATAGRAM_SEND_BUFFER: usize = 64 * MAX_WAITING_DATAGRAM_BYTES;
+
 /// How many ended sessions a connection remembers.
 const MAX_ENDED_SESSIONS: usize = 256;
 
@@ -41,6 +49,14 @@ impl QuinnHandle {
 
 impl ConnectionHandle for QuinnHandle {
     fn send_datagram(&self, payload: Bytes) -> Result<()> {
+        // A peer that takes nothing in: dropped here, and never by quinn. When
+        // its buffer is full quinn-proto 0.11.17 takes the size of a datagram
+        // it drops off its count twice, and after enough of them the count
+        // passes zero and the connection panics. See `DATAGRAM_SEND_BUFFER`.
+        let waiting = DATAGRAM_SEND_BUFFER.saturating_sub(self.conn.datagram_send_buffer_space());
+        if waiting + payload.len() > MAX_WAITING_DATAGRAM_BYTES {
+            return Ok(());
+        }
         self.conn.send_datagram(payload).map_err(|e| match e {
             quinn::SendDatagramError::UnsupportedByPeer | quinn::SendDatagramError::Disabled => {
                 Error::DatagramUnsupported

@@ -266,7 +266,7 @@ pub(crate) fn transport_config_with(
     // synchronised spike from many peers while the session queues drain it,
     // and quinn drops from it before the application ever sees pressure.
     transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
-    transport.datagram_send_buffer_size(256 * 1024);
+    transport.datagram_send_buffer_size(crate::connection::DATAGRAM_SEND_BUFFER);
 
     // quinn defaults to 100 concurrent streams per direction. WebTransport
     // applications routinely want far more (a stream per request or per

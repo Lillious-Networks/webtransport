@@ -182,6 +182,14 @@ export class WebTransportDatagramDuplexStream {
   sendSync(payload: ArrayBufferView | ArrayBuffer): boolean;
 
   /**
+   * Sends one datagram from the transport's own threads. Not in the spec.
+   *
+   * The cheapest way for the calling thread, which only copies the bytes.
+   * Returns whether it was taken for sending.
+   */
+  sendQueued(payload: ArrayBufferView | ArrayBuffer): boolean;
+
+  /**
    * Sends several datagrams in one crossing into the transport. Not in the
    * spec. Returns how many were accepted.
    */

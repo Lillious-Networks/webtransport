@@ -9,6 +9,7 @@
 
 import { markHandled, toWebTransportError } from "./errors.ts";
 import type { NativeBidiStream, NativeRecvStream, NativeSendStream } from "./native.ts";
+import { queueWrite } from "./outbox.ts";
 import type { WebTransport, WebTransportSendGroup } from "./index.ts";
 import type { WebTransportReceiveStreamStats, WebTransportSendStreamStats } from "./types.d.ts";
 
@@ -95,6 +96,14 @@ export class WebTransportSendStream extends WritableStream<BufferChunk> {
 
   constructor(native: NativeSendStream, options: SendStreamOptions = {}) {
     super({
+      start: (controller) => {
+        // An abort is told to the sink only once the write in flight has ended,
+        // and one that waits for the peer to read may never: resetting the
+        // stream is what ends it.
+        controller.signal.addEventListener("abort", () => {
+          native.reset(errorCodeFrom(controller.signal.reason)).catch(() => {});
+        });
+      },
       write: async (chunk) => {
         // Converted before the try: a chunk of the wrong type is a caller
         // mistake and must surface as TypeError, not as a transport error.
@@ -102,7 +111,7 @@ export class WebTransportSendStream extends WritableStream<BufferChunk> {
         try {
           // Resolves only once the transport has taken every byte, which is
           // what makes the stream's backpressure real.
-          await native.write(bytes);
+          await queueWrite(native, bytes);
         } catch (err) {
           throw toWebTransportError(err, "stream");
         }

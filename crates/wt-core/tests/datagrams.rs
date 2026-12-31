@@ -380,3 +380,36 @@ async fn draining_reaches_the_peer() {
     .await
     .expect("the peer should observe the drain");
 }
+
+/// On one thread nothing leaves while the loop below runs, as nothing does for
+/// a peer that has gone without a word. The connection must outlive it: this
+/// once panicked inside quinn and took the whole process with it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_peer_that_takes_nothing_in_does_not_break_the_connection() {
+    let (_server, url, hash, mut incoming) = start_server();
+    let connected = with_timeout("connect", client::connect(&url, pinned(hash)))
+        .await
+        .expect("connect");
+    let server_session = with_timeout("accept", incoming.recv())
+        .await
+        .expect("accept")
+        .accept();
+
+    for size in [1, 100, 1000] {
+        for _ in 0..50_000 {
+            server_session.send_datagram(&vec![7; size]).expect("send");
+        }
+    }
+
+    // What fitted still arrives, and the connection carries on after it.
+    let first = with_timeout("datagram", connected.session.recv_datagram())
+        .await
+        .expect("a datagram should arrive");
+    assert_eq!(&first[..], [7]);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    server_session.send_datagram(b"after").expect("send");
+    with_timeout("the last datagram", async {
+        while connected.session.recv_datagram().await.as_deref() != Some(b"after") {}
+    })
+    .await;
+}

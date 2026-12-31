@@ -33,6 +33,8 @@ pub struct SendStream {
     /// Bytes handed to the transport, for `WebTransportSendStreamStats`.
     bytes_written: Arc<AtomicU64>,
     finished: Arc<std::sync::atomic::AtomicBool>,
+    /// Set by a reset, which a write that waits for the peer gives way to.
+    resetting: tokio::sync::watch::Sender<bool>,
     /// The scheduler governing this stream's turn to send, and the id it is
     /// known by. Absent for streams opened before a scheduler existed.
     scheduler: Option<(Arc<SendScheduler>, u64)>,
@@ -58,6 +60,7 @@ impl SendStream {
             bytes_written: Arc::new(AtomicU64::new(0)),
             finished: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             scheduler: None,
+            resetting: tokio::sync::watch::Sender::new(false),
         }
     }
 
@@ -96,7 +99,7 @@ impl SendStream {
         let Some((scheduler, id)) = &self.scheduler else {
             // No scheduler: write straight through.
             let mut stream = self.inner.lock().await;
-            stream.write_all(data).await.map_err(map_write_error)?;
+            self.unless_reset(stream.write_all(data)).await?;
             self.bytes_written
                 .fetch_add(data.len() as u64, Ordering::Relaxed);
             return Ok(());
@@ -118,14 +121,14 @@ impl SendStream {
 
             let result = {
                 let mut stream = self.inner.lock().await;
-                stream.write_all(slice).await
+                self.unless_reset(stream.write_all(slice)).await
             };
             scheduler.wrote(*id, slice.len() as u64);
 
             if let Err(e) = result {
                 // Withdraw whatever is left; this stream is not sending again.
                 scheduler.remove(*id);
-                return Err(map_write_error(e));
+                return Err(e);
             }
 
             self.bytes_written
@@ -133,6 +136,20 @@ impl SendStream {
             offset = end;
         }
         Ok(())
+    }
+
+    /// A write, given up once the stream is reset: one that waits for the
+    /// peer's window holds the stream, and the reset would wait as long.
+    async fn unless_reset(
+        &self,
+        write: impl std::future::Future<Output = std::result::Result<(), quinn::WriteError>>,
+    ) -> Result<()> {
+        let mut resetting = self.resetting.subscribe();
+        tokio::select! {
+            biased;
+            _ = resetting.wait_for(|reset| *reset) => Err(Error::StreamClosed),
+            written = write => written.map_err(map_write_error),
+        }
     }
 
     /// Writes what fits in the current flow-control window without waiting.
@@ -163,6 +180,7 @@ impl SendStream {
     /// Aborts the stream with an application error code.
     pub async fn reset(&self, code: u32) -> Result<()> {
         self.finished.store(true, Ordering::SeqCst);
+        self.resetting.send_replace(true);
         if let Some((scheduler, id)) = &self.scheduler {
             scheduler.remove(*id);
         }

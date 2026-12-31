@@ -6,6 +6,7 @@
  */
 
 import { toWebTransportError } from "./errors.ts";
+import { flushSoon } from "./outbox.ts";
 import { toSendOrderValue } from "./streams.ts";
 import type { BufferChunk } from "./streams.ts";
 import type { NativeSession } from "./native.ts";
@@ -294,6 +295,19 @@ export class WebTransportDatagramDuplexStream {
       // exactly as one lost in flight would be.
       return false;
     }
+  }
+
+  /**
+   * Sends one datagram from the transport's own threads: the cheapest way for
+   * the calling thread, which only copies the bytes. Not in the spec.
+   *
+   * @returns whether it was taken for sending. One that the path cannot carry
+   * is dropped later, without a word.
+   */
+  sendQueued(payload: BufferChunk): boolean {
+    if (!this.#native?.queueDatagram(toBytes(payload))) return false;
+    flushSoon();
+    return true;
   }
 
   /**

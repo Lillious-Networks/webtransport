@@ -436,3 +436,35 @@ describe("datagramsReadableType", () => {
     ).toThrow(TypeError);
   });
 });
+
+describe("sending from the transport's own threads", () => {
+  test("queued datagrams all arrive, in order, and the array may be reused at once", async () => {
+    const wt = new WebTransport(url(), options());
+    await wt.ready;
+    const session = await nextSession();
+    const reader = wt.datagrams.readable.getReader();
+    const bytes = new Uint8Array(4);
+    for (let i = 0; i < 300; i++) {
+      new DataView(bytes.buffer).setUint32(0, i);
+      expect(session.datagrams.sendQueued(bytes)).toBe(true);
+    }
+    const got: number[] = [];
+    while (got.length < 300) {
+      const { value } = await reader.read();
+      got.push(new DataView(value!.buffer, value!.byteOffset).getUint32(0));
+    }
+    expect(got).toEqual(Array.from({ length: 300 }, (_, i) => i));
+    wt.close({ closeCode: 0, reason: "" });
+    await wt.closed;
+  });
+
+  test("a queued datagram before the session is up, or after it ended, is nothing to fail on", async () => {
+    const wt = new WebTransport(url(), options());
+    expect(wt.datagrams.sendQueued(new Uint8Array(4))).toBe(false);
+    await wt.ready;
+    await nextSession();
+    wt.close({ closeCode: 0, reason: "" });
+    await wt.closed;
+    expect(() => wt.datagrams.sendQueued(new Uint8Array(4))).not.toThrow();
+  });
+});
