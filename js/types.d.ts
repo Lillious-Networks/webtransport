@@ -73,9 +73,9 @@ export interface WebTransportReceiveStreamStats {
 /**
  * Connection statistics.
  *
- * Members the transport cannot source are absent rather than zero, so callers
- * can tell "not measured" from "measured as none": `rttVariation` and
- * `estimatedSendRate` are never present.
+ * Members the transport cannot source are not zero, so callers can tell "not
+ * measured" from "measured as none": `rttVariation` is never present, and
+ * `estimatedSendRate` is always null.
  */
 /**
  * Datagram counters. Only `droppedIncoming` has a real source: the session's
@@ -101,6 +101,7 @@ export interface WebTransportConnectionStats {
   /** Milliseconds. */
   minRtt: number;
   congestionWindow: number;
+  estimatedSendRate: number | null;
   atSendCapacity: boolean;
   datagrams: WebTransportDatagramStats;
 }

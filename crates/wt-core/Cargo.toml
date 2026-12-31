@@ -27,4 +27,4 @@ self-signed = ["dep:rcgen"]
 
 [dev-dependencies]
 wt-proto = { path = '../wt-proto' }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }

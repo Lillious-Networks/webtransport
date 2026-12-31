@@ -200,6 +200,24 @@ describe("exportKeyingMaterial", () => {
     wt.close();
   });
 
+  test("waits for the handshake when called while connecting", async () => {
+    const { server } = await pair();
+    const wt = new WebTransport(`https://localhost:${server.port}/spec`, options());
+    transports.push(wt);
+    const early = await wt.exportKeyingMaterial(label, context, 32);
+    expect(early).toEqual(await wt.exportKeyingMaterial(label, context, 32));
+  });
+
+  test("rejects when the session closes while connecting", async () => {
+    const { server } = await pair();
+    const wt = new WebTransport(`https://localhost:${server.port}/spec`, options());
+    const early = wt.exportKeyingMaterial(label, context, 32);
+    wt.close();
+    await expect(early).rejects.toMatchObject({ name: "InvalidStateError" });
+    await expect(wt.ready).rejects.toBeInstanceOf(WebTransportError);
+    await wt.closed;
+  });
+
   test("different sessions derive different material", async () => {
     const first = await pair();
     const second = await pair();
@@ -236,13 +254,15 @@ describe("getStats", () => {
     wt.close();
   });
 
-  test("omits members the transport cannot source", async () => {
-    const { wt } = await pair();
-    const stats = await wt.getStats();
+  test("does not report members the transport cannot source as measured", async () => {
+    const { wt, session } = await pair();
 
     // Reporting these as 0 would read as a measurement rather than an absence.
-    expect("rttVariation" in stats).toBe(false);
-    expect("estimatedSendRate" in stats).toBe(false);
+    for (const stats of [await wt.getStats(), await session.getStats()]) {
+      expect("rttVariation" in stats).toBe(false);
+      // Null is its default in the IDL.
+      expect(stats.estimatedSendRate).toBeNull();
+    }
 
     wt.close();
   });

@@ -7,11 +7,21 @@
 use crate::error::{Error, Result};
 use crate::session::{ConnectionHandle, Session};
 use bytes::Bytes;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
-use tokio::sync::mpsc;
+use std::time::Duration;
+use tokio::sync::{mpsc, Notify, Semaphore};
 use wt_proto::datagram;
 use wt_proto::frame::{frame_type, stream_type};
+
+/// How long a stream waits for its session to be registered.
+const EARLY_STREAM_WAIT: Duration = Duration::from_secs(5);
+
+/// How many streams of one connection may wait for their sessions at a time.
+const MAX_EARLY_STREAMS: usize = 256;
+
+/// How many ended sessions a connection remembers.
+const MAX_ENDED_SESSIONS: usize = 256;
 
 /// A quinn connection exposed through the session-facing handle.
 #[derive(Debug)]
@@ -63,9 +73,24 @@ impl ConnectionHandle for QuinnHandle {
 ///
 /// Registration is separate from the connection handle so the demux task can
 /// route datagrams without holding the connection lock.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SessionRegistry {
     sessions: RwLock<HashMap<u64, Session>>,
+    /// The sessions that ended last: a late stream of one has nothing to wait for.
+    ended: RwLock<VecDeque<u64>>,
+    registered: Notify,
+    early_streams: Semaphore,
+}
+
+impl Default for SessionRegistry {
+    fn default() -> Self {
+        Self {
+            sessions: RwLock::default(),
+            ended: RwLock::default(),
+            registered: Notify::new(),
+            early_streams: Semaphore::new(MAX_EARLY_STREAMS),
+        }
+    }
 }
 
 impl SessionRegistry {
@@ -75,6 +100,39 @@ impl SessionRegistry {
 
     pub fn insert(&self, session: Session) {
         self.sessions.write().unwrap().insert(session.id(), session);
+        self.registered.notify_waiters();
+    }
+
+    /// The session a stream belongs to, waiting for it when it is not registered yet.
+    ///
+    /// QUIC does not order streams among each other, so one opened right after
+    /// the CONNECT exchange can be read before that exchange has been. The
+    /// draft (§4.6) has such streams buffered. `None` for a session that has
+    /// ended, one that is not registered in time, and when too many streams
+    /// are waiting already.
+    pub async fn session_of_stream(&self, id: u64) -> Option<Session> {
+        if let Some(session) = self.get(id) {
+            return Some(session);
+        }
+        let _place = self.early_streams.try_acquire().ok()?;
+        tokio::time::timeout(EARLY_STREAM_WAIT, async {
+            loop {
+                let registered = self.registered.notified();
+                tokio::pin!(registered);
+                // Listening before looking, so a registration in between is not missed.
+                registered.as_mut().enable();
+                if let Some(session) = self.get(id) {
+                    return Some(session);
+                }
+                if self.ended.read().unwrap().contains(&id) {
+                    return None;
+                }
+                registered.await;
+            }
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     pub fn get(&self, id: u64) -> Option<Session> {
@@ -82,7 +140,13 @@ impl SessionRegistry {
     }
 
     pub fn remove(&self, id: u64) -> Option<Session> {
-        self.sessions.write().unwrap().remove(&id)
+        let session = self.sessions.write().unwrap().remove(&id)?;
+        let mut ended = self.ended.write().unwrap();
+        if ended.len() == MAX_ENDED_SESSIONS {
+            ended.pop_front();
+        }
+        ended.push_back(id);
+        Some(session)
     }
 
     pub fn len(&self) -> usize {
@@ -173,6 +237,14 @@ impl Connection {
         self.handle.connection()
     }
 
+    /// The session a stream belongs to (see [`SessionRegistry::session_of_stream`]), as long as the connection lasts.
+    async fn session_of_stream(&self, id: u64) -> Option<Session> {
+        tokio::select! {
+            session = self.registry.session_of_stream(id) => session,
+            _ = self.quinn().closed() => None,
+        }
+    }
+
     /// Accepts every incoming stream and routes it by type.
     ///
     /// This is the connection's only stream acceptor. A bidirectional stream is
@@ -206,7 +278,7 @@ impl Connection {
                         Ok(pair) => pair,
                         Err(_) => return,
                     };
-                    let registry = this.registry.clone();
+                    let connection = this.clone();
                     let requests = requests.clone();
                     // Per-stream task: a peer that opens a stream then stalls
                     // before writing its header must not block other streams.
@@ -221,7 +293,7 @@ impl Connection {
                                     Ok(v) => v,
                                     Err(_) => return,
                                 };
-                            if let Some(session) = registry.get(session_id) {
+                            if let Some(session) = connection.session_of_stream(session_id).await {
                                 session
                                     .deliver_bi(crate::stream::BidiStream {
                                         send: Arc::new(crate::stream::SendStream::from_quinn(send)),
@@ -255,7 +327,7 @@ impl Connection {
                         Ok(s) => s,
                         Err(_) => return,
                     };
-                    let registry = this.registry.clone();
+                    let connection = this.clone();
                     let settings = settings.clone();
                     tokio::spawn(async move {
                         let (ty, rest) = match crate::h3::read_stream_type(&mut recv).await {
@@ -268,7 +340,7 @@ impl Connection {
                                     Ok(v) => v,
                                     Err(_) => return,
                                 };
-                            if let Some(session) = registry.get(session_id) {
+                            if let Some(session) = connection.session_of_stream(session_id).await {
                                 session
                                     .deliver_uni(Arc::new(crate::stream::RecvStream::from_quinn(
                                         recv,
@@ -416,6 +488,65 @@ mod tests {
         assert!(registry.route_datagram(framed(0, b"first")));
         registry.remove(0);
         assert!(!registry.route_datagram(framed(0, b"second")));
+    }
+
+    /// A stream can be read before the CONNECT exchange its session comes from
+    /// is, and used to be dropped then: the peer had opened it for nothing.
+    #[tokio::test]
+    async fn a_stream_ahead_of_its_session_waits_for_it() {
+        let registry = Arc::new(SessionRegistry::new());
+        let early = {
+            let registry = registry.clone();
+            tokio::spawn(async move { registry.session_of_stream(4).await })
+        };
+        // The test runs on one thread: the stream has had its turn after this.
+        tokio::task::yield_now().await;
+        assert_eq!(
+            registry.early_streams.available_permits(),
+            MAX_EARLY_STREAMS - 1
+        );
+
+        let conn = Arc::new(FakeConn::default());
+        for id in [0, 4] {
+            registry.insert(Session::new(id, conn.clone(), true, DEFAULT_DATAGRAM_QUEUE));
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(early.await.unwrap().map(|s| s.id()), Some(4));
+        assert_eq!(
+            registry.early_streams.available_permits(),
+            MAX_EARLY_STREAMS
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_whose_session_never_comes_is_given_up() {
+        let (registry, _sessions) = registry_with(&[0]);
+        let started = tokio::time::Instant::now();
+        assert!(registry.session_of_stream(8).await.is_none());
+        assert_eq!(started.elapsed().as_secs(), EARLY_STREAM_WAIT.as_secs());
+    }
+
+    /// Waiting here would keep a closing connection busy for nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_stream_of_an_ended_session_does_not_wait() {
+        let (registry, _sessions) = registry_with(&[0]);
+        registry.remove(0);
+        let started = tokio::time::Instant::now();
+        assert!(registry.session_of_stream(0).await.is_none());
+        assert!(started.elapsed().is_zero());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_so_many_streams_wait() {
+        let (registry, _sessions) = registry_with(&[]);
+        let _places = registry
+            .early_streams
+            .acquire_many(MAX_EARLY_STREAMS as u32)
+            .await
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        assert!(registry.session_of_stream(4).await.is_none());
+        assert!(started.elapsed().is_zero());
     }
 
     #[test]

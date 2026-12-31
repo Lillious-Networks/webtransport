@@ -88,14 +88,6 @@ const CONTRADICTS_SPEC: Array<{ match: RegExp; why: string }> = [
     match: /^Datagram's outgoingMaxBufferedDatagrams correctly regulates/,
     why: "needs an outgoing datagram queue in the engine; sends go straight to quinn, so nothing is buffered to apply backpressure against",
   },
-  {
-    // The IDL requires all three arguments. w3c/webtransport#774 raised the
-    // prose/IDL mismatch and #775 resolved it by keeping them required, so
-    // these calls would throw in a browser too.
-    match:
-      /^exportKeyingMaterial (with only label|with label and context|accepts (both ArrayBufferView|long label|long context)|rejects with InvalidStateError|throws RangeError)|^Different (labels|contexts|connections) produce|^Same label on same connection/,
-    why: "calls exportKeyingMaterial with fewer than the 3 arguments the IDL requires (w3c/webtransport#775)",
-  },
 ];
 
 /** Per-test deadline, and a longer one for a whole file of them. */

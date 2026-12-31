@@ -173,8 +173,8 @@ export class WebTransportServerSession {
   /**
    * Connection statistics for this session.
    *
-   * Members the transport cannot source are omitted rather than reported as
-   * zero, so a caller can tell "nothing sent" apart from "not measured".
+   * Members the transport cannot source are omitted or null rather than zero,
+   * so a caller can tell "nothing sent" apart from "not measured".
    */
   async getStats(): Promise<Partial<WebTransportConnectionStats>> {
     const stats = this.#native.getStats();
@@ -190,6 +190,7 @@ export class WebTransportServerSession {
       smoothedRtt: stats.smoothedRtt,
       minRtt: stats.minRtt,
       congestionWindow: Number(stats.congestionWindow),
+      estimatedSendRate: null,
       atSendCapacity: false,
       datagrams: {
         droppedIncoming: Number(this.#native.datagramsDropped ?? 0n),

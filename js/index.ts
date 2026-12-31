@@ -220,6 +220,17 @@ export class WebTransport {
         allowPooling: options.allowPooling ?? false,
       });
 
+      // Closed while it was connecting: the session made meanwhile ends with
+      // it, and what waited for the session is told that there is none.
+      if (this.#currentState() === "closed") {
+        const { closeCode = 0, reason = "" } = await this.#closed;
+        session.close({ closeCode, reason });
+        const error = new WebTransportError("the session was closed while connecting", { source: "session" });
+        this.#rejectSession(error);
+        this.#rejectReady(error);
+        return;
+      }
+
       this.#native = session;
       this.#state = "connected";
       this.#reliability = session.reliability as WebTransportReliabilityMode;
@@ -488,11 +499,17 @@ export class WebTransport {
       );
     }
 
-    if (this.#state === "closed" || this.#state === "failed") {
-      throw new DOMException("the session is closed", "InvalidStateError");
+    // Called before the handshake finishes, this waits for it: the keys come from it.
+    if (this.#state === "connecting") {
+      try {
+        await this.#sessionReady;
+      } catch {
+        throw new DOMException("the session failed", "InvalidStateError");
+      }
     }
-    if (!this.#native) {
-      throw new DOMException("the session is not connected yet", "InvalidStateError");
+    const state = this.#currentState();
+    if (state === "closed" || state === "failed" || !this.#native) {
+      throw new DOMException("the session is closed", "InvalidStateError");
     }
     try {
       return this.#native.exportKeyingMaterial(labelBytes, contextBytes, outputLength);
@@ -504,9 +521,10 @@ export class WebTransport {
   /**
    * Connection statistics.
    *
-   * Members this transport cannot source are absent rather than zero:
-   * `rttVariation` (quinn tracks no RTT variance) and `estimatedSendRate`
-   * (quinn exposes no estimate). Reporting a zero would read as a measurement.
+   * Members this transport cannot source are not reported as zero, which would
+   * read as a measurement: `rttVariation` (quinn tracks no RTT variance) is
+   * absent, and `estimatedSendRate` (quinn exposes no estimate) is null, its
+   * default in the IDL.
    * Once the session has ended there is no connection to measure, and the
    * dictionary is empty.
    */
@@ -546,6 +564,7 @@ export class WebTransport {
       smoothedRtt: stats.smoothedRtt,
       minRtt: stats.minRtt,
       congestionWindow: Number(stats.congestionWindow),
+      estimatedSendRate: null,
       atSendCapacity: false,
       // Required by the IDL, so it is always present. Only droppedIncoming
       // has a real source: the session's bounded receive queue counts what it
