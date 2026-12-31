@@ -138,6 +138,13 @@ export class WebTransportSendStream extends WritableStream<ArrayBufferView | Arr
 
 export class WebTransportReceiveStream extends ReadableStream<Uint8Array> {
   private constructor();
+  /**
+   * Reads the stream to its end, calling `onChunk` with each chunk as it comes.
+   * Not in the spec: the cheapest way to read many streams that bring little at
+   * a time. Resolves at the end of the stream, rejects when it fails or with
+   * what `onChunk` threw. A chunk is a view of a buffer it shares with others.
+   */
+  readTo(onChunk: (chunk: Uint8Array) => void): Promise<void>;
   getStats(): Promise<WebTransportReceiveStreamStats>;
 }
 
@@ -188,6 +195,12 @@ export class WebTransportDatagramDuplexStream {
    * Returns whether it was taken for sending.
    */
   sendQueued(payload: ArrayBufferView | ArrayBuffer): boolean;
+
+  /**
+   * This session's number for `sendDatagramsTo`. Not in the spec. 0 before the
+   * handshake completes and once the session has ended.
+   */
+  readonly sessionNumber: number;
 
   /**
    * Sends several datagrams in one crossing into the transport. Not in the
@@ -328,6 +341,15 @@ export interface WebTransportServer {
 
 /** Starts a WebTransport server. */
 export function serve(options: ServeOptions): Promise<WebTransportServer>;
+
+/**
+ * Sends datagrams to many sessions in one crossing. Not in the spec.
+ *
+ * They lie one after the other in `data`: the first `lengths[0]` bytes go to
+ * the session whose `datagrams.sessionNumber` is `sessions[0]`, and so on.
+ * Returns how many were taken for sending.
+ */
+export function sendDatagramsTo(sessions: Uint32Array, lengths: Uint32Array, data: Uint8Array): number;
 
 /**
  * Generates a self-signed certificate for local development, with the SHA-256

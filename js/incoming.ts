@@ -16,19 +16,24 @@ export function makeIncomingStreams<N, T>(
   accept: () => Promise<N | null | undefined>,
   wrap: (native: N) => T,
 ): ReadableStream<T> {
-  return new ReadableStream<T>({
-    async pull(controller) {
-      try {
-        const native = await accept();
-        if (native === null || native === undefined) {
-          // The session ended, so no further streams can arrive.
-          controller.close();
-          return;
+  return new ReadableStream<T>(
+    {
+      async pull(controller) {
+        try {
+          const native = await accept();
+          if (native === null || native === undefined) {
+            // The session ended, so no further streams can arrive.
+            controller.close();
+            return;
+          }
+          controller.enqueue(wrap(native));
+        } catch (err) {
+          controller.error(toWebTransportError(err, "session"));
         }
-        controller.enqueue(wrap(native));
-      } catch (err) {
-        controller.error(toWebTransportError(err, "session"));
-      }
+      },
     },
-  });
+    // Accepts only when a stream is asked for: most sessions never look at one
+    // of the two kinds, and an accept that waits is not free.
+    { highWaterMark: 0 },
+  );
 }

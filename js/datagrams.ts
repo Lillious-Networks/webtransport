@@ -6,6 +6,7 @@
  */
 
 import { toWebTransportError } from "./errors.ts";
+import { native as addon } from "./native.ts";
 import { flushSoon } from "./outbox.ts";
 import { toSendOrderValue } from "./streams.ts";
 import type { BufferChunk } from "./streams.ts";
@@ -311,6 +312,14 @@ export class WebTransportDatagramDuplexStream {
   }
 
   /**
+   * This session's number for `sendDatagramsTo`, or 0 while there is none:
+   * before the handshake completes and once the session has ended.
+   */
+  get sessionNumber(): number {
+    return this.#native?.number ?? 0;
+  }
+
+  /**
    * Sends several datagrams in one crossing into the transport.
    *
    * @returns how many were accepted
@@ -423,4 +432,17 @@ function toBytes(chunk: unknown): Uint8Array {
   }
   if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
   throw new TypeError("datagram chunks must be BufferSource");
+}
+
+/**
+ * Sends datagrams to many sessions in one crossing. Not in the spec.
+ *
+ * They lie one after the other in `data`: the first `lengths[0]` bytes go to
+ * the session whose `datagrams.sessionNumber` is `sessions[0]`, and so on. The
+ * transport's own threads send them; the bytes are copied before this returns.
+ *
+ * @returns how many were taken for sending
+ */
+export function sendDatagramsTo(sessions: Uint32Array, lengths: Uint32Array, data: Uint8Array): number {
+  return addon.sendDatagramsTo(sessions, lengths, data);
 }

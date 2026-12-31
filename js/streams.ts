@@ -9,6 +9,7 @@
 
 import { markHandled, toWebTransportError } from "./errors.ts";
 import type { NativeBidiStream, NativeRecvStream, NativeSendStream } from "./native.ts";
+import { readAll } from "./inbox.ts";
 import { queueWrite } from "./outbox.ts";
 import type { WebTransport, WebTransportSendGroup } from "./index.ts";
 import type { WebTransportReceiveStreamStats, WebTransportSendStreamStats } from "./types.d.ts";
@@ -76,6 +77,21 @@ export class WebTransportReceiveStream extends ReadableStream<Uint8Array> {
     this.#native = native;
   }
 
+  /**
+   * Reads the stream to its end, calling `onChunk` with each chunk as it comes.
+   * Not in the spec: the cheapest way to read many streams that bring little at
+   * a time, as no promise is made for a chunk. The stream is locked from then
+   * on. A chunk is a view of a buffer it shares with others.
+   *
+   * Resolves at the end of the stream. Rejects when the stream fails, or with
+   * what `onChunk` threw, and then nothing more is read.
+   */
+  async readTo(onChunk: (chunk: Uint8Array) => void): Promise<void> {
+    // Never released: this reader's place is taken. Throws on a locked stream.
+    this.getReader();
+    await readAll(this.#native, onChunk);
+  }
+
   async getStats(): Promise<WebTransportReceiveStreamStats> {
     const read = this.#native.bytesRead;
     // bytesReceived counts what arrived; without per-stream transport
@@ -95,6 +111,8 @@ export class WebTransportSendStream extends WritableStream<BufferChunk> {
   #transport: WebTransport | null;
 
   constructor(native: NativeSendStream, options: SendStreamOptions = {}) {
+    // Asked for at the first write: reading it from the addon is a call too.
+    let number = 0;
     super({
       start: (controller) => {
         // An abort is told to the sink only once the write in flight has ended,
@@ -111,7 +129,7 @@ export class WebTransportSendStream extends WritableStream<BufferChunk> {
         try {
           // Resolves only once the transport has taken every byte, which is
           // what makes the stream's backpressure real.
-          await queueWrite(native, bytes);
+          await queueWrite((number ||= native.number), bytes);
         } catch (err) {
           throw toWebTransportError(err, "stream");
         }

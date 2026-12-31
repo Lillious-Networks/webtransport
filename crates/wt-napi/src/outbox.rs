@@ -11,6 +11,8 @@
 //! Waking that task is itself a system call, so what is queued waits until the
 //! JS side flushes (once per task of its event loop) or `FLUSH_AT` of it wait.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use napi::bindgen_prelude::*;
@@ -34,6 +36,59 @@ enum Outgoing {
         token: u32,
         done: Arc<Done>,
     },
+    /// The writes of one `writeMany`, their bytes one after the other.
+    Writes {
+        data: Vec<u8>,
+        parts: Vec<Part>,
+        done: Arc<Done>,
+    },
+}
+
+struct Part {
+    stream: Arc<wt_core::SendStream>,
+    length: usize,
+    token: u32,
+}
+
+/// Streams by number, from the first time it is asked for until the JS handle
+/// goes.
+static STREAMS: Mutex<Option<HashMap<u32, Arc<wt_core::SendStream>>>> = Mutex::new(None);
+
+/// Gives a stream its number, never 0 and never one in use.
+pub(crate) fn number_stream(stream: &Arc<wt_core::SendStream>) -> u32 {
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    let mut streams = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+    let streams = streams.get_or_insert_with(Default::default);
+    loop {
+        let id = LAST.fetch_add(1, Relaxed).wrapping_add(1);
+        if id != 0 && !streams.contains_key(&id) {
+            streams.insert(id, stream.clone());
+            return id;
+        }
+    }
+}
+
+/// The stream's JS handle is gone. What it has queued is still written.
+pub(crate) fn forget_stream(id: u32) {
+    let gone = STREAMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|streams| streams.remove(&id));
+    // Dropped with the lock released.
+    drop(gone);
+}
+
+/// Its own task: a write waits for as long as its peer's window is full, and
+/// must hold up nobody else's.
+fn write(stream: Arc<wt_core::SendStream>, bytes: Vec<u8>, token: u32, done: Arc<Done>) {
+    tokio::spawn(async move {
+        let error = stream.write_all(&bytes).await.err();
+        done.finished(
+            token,
+            error.map(|e| crate::to_napi_err(e).reason.to_string()),
+        );
+    });
 }
 
 /// Finished writes of one JS context, not yet told to it.
@@ -95,25 +150,25 @@ fn outbox() -> &'static UnboundedSender<Vec<Outgoing>> {
                 for next in batch {
                     match next {
                         Outgoing::Datagram(session, bytes) => {
-                            WAITING_DATAGRAMS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                            WAITING_DATAGRAMS.fetch_sub(1, Relaxed);
                             // Unreliable: one that cannot be sent is lost.
                             let _ = session.send_datagram(&bytes);
                         }
-                        // Its own task: a write waits for as long as its peer's
-                        // window is full, and must hold up nobody else's.
                         Outgoing::Write {
                             stream,
                             bytes,
                             token,
                             done,
-                        } => {
-                            tokio::spawn(async move {
-                                let error = stream.write_all(&bytes).await.err();
-                                done.finished(
-                                    token,
-                                    error.map(|e| crate::to_napi_err(e).reason.to_string()),
-                                );
-                            });
+                        } => write(stream, bytes, token, done),
+                        Outgoing::Writes { data, parts, done } => {
+                            let mut start = 0;
+                            for part in parts {
+                                // A copy each, so one slow peer does not keep
+                                // the bytes of all the others.
+                                let bytes = data[start..start + part.length].to_vec();
+                                start += part.length;
+                                write(part.stream, bytes, part.token, done.clone());
+                            }
                         }
                     }
                 }
@@ -146,7 +201,6 @@ pub fn flush_outbox() {
 
 /// Queues a datagram. False when too many wait already.
 pub(crate) fn queue_datagram(session: &wt_core::Session, payload: &[u8]) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
     if WAITING_DATAGRAMS.fetch_add(1, Relaxed) >= MAX_WAITING_DATAGRAMS {
         WAITING_DATAGRAMS.fetch_sub(1, Relaxed);
         return false;
@@ -190,6 +244,60 @@ impl WriteQueue {
             token,
             done: self.done.clone(),
         });
+    }
+
+    /// Queues a write to each of `streams` (their numbers) in one call: the
+    /// first `lengths[0]` bytes of `data` go to `streams[0]`, and so on. As
+    /// `write` otherwise, and hands over what is queued.
+    #[napi]
+    pub fn write_many(
+        &self,
+        streams: Uint32Array,
+        lengths: Uint32Array,
+        tokens: Uint32Array,
+        data: Uint8Array,
+    ) -> Result<()> {
+        let total: usize = lengths.iter().map(|length| *length as usize).sum();
+        if streams.len() != lengths.len() || streams.len() != tokens.len() || total > data.len() {
+            return Err(Error::new(
+                Status::InvalidArg,
+                "there must be a length and a token for each stream, and the bytes of all",
+            ));
+        }
+        let mut bytes = Vec::with_capacity(total);
+        let mut parts = Vec::with_capacity(streams.len());
+        let mut gone = Vec::new();
+        {
+            let numbered = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut start = 0;
+            for i in 0..streams.len() {
+                let (length, token) = (lengths[i] as usize, tokens[i]);
+                match numbered.as_ref().and_then(|all| all.get(&streams[i])) {
+                    Some(stream) => {
+                        bytes.extend_from_slice(&data[start..start + length]);
+                        parts.push(Part {
+                            stream: stream.clone(),
+                            length,
+                            token,
+                        });
+                    }
+                    None => gone.push(token),
+                }
+                start += length;
+            }
+        }
+        for token in gone {
+            self.done
+                .finished(token, Some("the stream is closed".to_string()));
+        }
+        let mut queued = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+        queued.push(Outgoing::Writes {
+            data: bytes,
+            parts,
+            done: self.done.clone(),
+        });
+        hand_over(&mut queued);
+        Ok(())
     }
 
     /// Takes the writes that ended.

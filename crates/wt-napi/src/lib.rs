@@ -18,6 +18,9 @@ use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi::threadsafe_function::ThreadSafeCallContext;
 use napi_derive::napi;
 
+pub mod bulk;
+pub mod endings;
+pub mod inbox;
 pub mod outbox;
 
 use std::sync::Arc;
@@ -102,6 +105,35 @@ fn to_napi_err(e: wt_core::Error) -> Error {
     Error::new(Status::GenericFailure, e.to_string())
 }
 
+/// Waits for a session's end and says how it ended.
+async fn ended(mut watch: tokio::sync::watch::Receiver<State>) -> JsCloseInfo {
+    loop {
+        let state = watch.borrow().clone();
+        match state {
+            State::Closed(info) => {
+                return JsCloseInfo {
+                    close_code: info.code,
+                    reason: info.reason,
+                }
+            }
+            State::Failed(reason) => {
+                return JsCloseInfo {
+                    close_code: 0,
+                    reason,
+                }
+            }
+            _ => {}
+        }
+        if watch.changed().await.is_err() {
+            // The session was dropped without a recorded close.
+            return JsCloseInfo {
+                close_code: 0,
+                reason: String::new(),
+            };
+        }
+    }
+}
+
 /// A connected WebTransport session, as seen from JS.
 #[napi]
 pub struct WebTransportSession {
@@ -111,6 +143,8 @@ pub struct WebTransportSession {
 /// Keeps the session alive together with whatever handles its transport needs.
 struct SessionHolder {
     session: Session,
+    /// Its number for `sendDatagramsTo`, once asked for.
+    number: std::sync::OnceLock<u32>,
     /// The negotiated subprotocol, empty when none was chosen.
     protocol: String,
     /// The client-side handles (endpoint, CONNECT stream, h3 sender) whose drop
@@ -137,6 +171,9 @@ impl Drop for SessionHolder {
         // `Session` clone, which from here would resurrect the value being
         // dropped and deadlock against the locks this thread may hold.
         self.session.close_locally(CloseInfo::default());
+        if let Some(number) = self.number.get() {
+            bulk::forget(*number);
+        }
     }
 }
 
@@ -219,6 +256,15 @@ impl WebTransportSession {
     #[napi]
     pub fn queue_datagram(&self, payload: Uint8Array) -> bool {
         outbox::queue_datagram(&self.inner.session, payload.as_ref())
+    }
+
+    /// This session's number for `sendDatagramsTo`.
+    #[napi(getter)]
+    pub fn number(&self) -> u32 {
+        *self
+            .inner
+            .number
+            .get_or_init(|| bulk::number(&self.inner.session))
     }
 
     /// Sends several datagrams in one call.
@@ -394,35 +440,8 @@ impl WebTransportSession {
         // after the program had already finished successfully. With nothing
         // rooted there is no root to release, and napi's release path returns
         // early instead.
-        let mut watch = self.inner.session.watch();
-        AsyncBlockBuilder::new(async move {
-            loop {
-                let state = watch.borrow().clone();
-                match state {
-                    State::Closed(info) => {
-                        return Ok(JsCloseInfo {
-                            close_code: info.code,
-                            reason: info.reason,
-                        })
-                    }
-                    State::Failed(reason) => {
-                        return Ok(JsCloseInfo {
-                            close_code: 0,
-                            reason,
-                        })
-                    }
-                    _ => {}
-                }
-                if watch.changed().await.is_err() {
-                    // The session was dropped without a recorded close.
-                    return Ok(JsCloseInfo {
-                        close_code: 0,
-                        reason: String::new(),
-                    });
-                }
-            }
-        })
-        .build(env)
+        let watch = self.inner.session.watch();
+        AsyncBlockBuilder::new(async move { Ok(ended(watch).await) }).build(env)
     }
 
     /// Resolves once the session begins draining. Backs the `draining` promise.
@@ -479,7 +498,10 @@ impl WebTransportSession {
                 .open_uni_with(group, order, wait)
                 .await
                 .map_err(to_napi_err)?;
-            Ok(WtSendStream { inner: send })
+            Ok(WtSendStream {
+                inner: send,
+                number: Default::default(),
+            })
         })
         .build(env)
     }
@@ -601,10 +623,28 @@ impl WebTransportSession {
 #[napi]
 pub struct WtSendStream {
     inner: Arc<wt_core::SendStream>,
+    /// Its number for `WriteQueue.writeMany`, once asked for.
+    number: std::sync::OnceLock<u32>,
+}
+
+impl Drop for WtSendStream {
+    fn drop(&mut self) {
+        if let Some(number) = self.number.get() {
+            outbox::forget_stream(*number);
+        }
+    }
 }
 
 #[napi]
 impl WtSendStream {
+    /// This stream's number for `WriteQueue.writeMany`.
+    #[napi(getter)]
+    pub fn number(&self) -> u32 {
+        *self
+            .number
+            .get_or_init(|| outbox::number_stream(&self.inner))
+    }
+
     /// Writes a chunk, resolving once the transport has accepted all of it.
     ///
     /// The pending promise is what gives the JS WritableStream real
@@ -700,7 +740,7 @@ impl WtSendStream {
 /// The receive half of a WebTransport stream.
 #[napi]
 pub struct WtRecvStream {
-    inner: Arc<wt_core::RecvStream>,
+    pub(crate) inner: Arc<wt_core::RecvStream>,
 }
 
 #[napi]
@@ -750,6 +790,7 @@ impl WtBidiStream {
     pub fn writable(&self) -> WtSendStream {
         WtSendStream {
             inner: self.send.clone(),
+            number: Default::default(),
         }
     }
 
@@ -828,6 +869,7 @@ pub async fn connect(url: String, options: Option<JsClientOptions>) -> Result<We
     Ok(WebTransportSession {
         inner: Arc::new(SessionHolder {
             session,
+            number: Default::default(),
             protocol,
             _client: Some(connected),
         }),
@@ -921,6 +963,7 @@ impl IncomingSession {
         Ok(WebTransportSession {
             inner: Arc::new(SessionHolder {
                 session,
+                number: Default::default(),
                 protocol: String::new(),
                 _client: None,
             }),

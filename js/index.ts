@@ -669,6 +669,7 @@ export {
   WebTransportSendStream,
   WebTransportWriter,
 };
+export { sendDatagramsTo } from "./datagrams.ts";
 export { serve, WebTransportServerSession, WebTransportSessionRequest } from "./server.ts";
 export type { ServeOptions, WebTransportServer } from "./server.ts";
 export { generateSelfSigned, generateCaSigned, signWithCa } from "./cert.ts";

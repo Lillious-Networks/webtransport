@@ -250,6 +250,11 @@ pub fn client_config_for(
 /// can raise it per endpoint.
 pub const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 2000;
 
+/// How long a connection may be silent before this end says something. A session
+/// on which neither side has anything to say would otherwise end after quinn's
+/// 30 seconds. Under half of that, so one lost packet does not end it either.
+const KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(12);
+
 /// Transport settings shared by both ends, with the default stream limit.
 pub(crate) fn transport_config(congestion: CongestionControl) -> quinn::TransportConfig {
     transport_config_with(congestion, DEFAULT_MAX_CONCURRENT_STREAMS)
@@ -267,6 +272,7 @@ pub(crate) fn transport_config_with(
     // and quinn drops from it before the application ever sees pressure.
     transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
     transport.datagram_send_buffer_size(crate::connection::DATAGRAM_SEND_BUFFER);
+    transport.keep_alive_interval(Some(KEEP_ALIVE));
 
     // quinn defaults to 100 concurrent streams per direction. WebTransport
     // applications routinely want far more (a stream per request or per

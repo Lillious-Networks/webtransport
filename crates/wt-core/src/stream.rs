@@ -219,6 +219,8 @@ impl SendStream {
 pub struct RecvStream {
     inner: Mutex<quinn::RecvStream>,
     bytes_read: Arc<AtomicU64>,
+    /// Set by a stop, which a read that waits for the peer gives way to.
+    stopping: tokio::sync::watch::Sender<bool>,
 }
 
 impl std::fmt::Debug for RecvStream {
@@ -239,6 +241,7 @@ impl RecvStream {
         Self {
             inner: Mutex::new(inner),
             bytes_read: Arc::new(AtomicU64::new(0)),
+            stopping: tokio::sync::watch::Sender::new(false),
         }
     }
 
@@ -249,7 +252,13 @@ impl RecvStream {
         let limit = max.unwrap_or(DEFAULT_READ_CHUNK).max(1);
         let mut stream = self.inner.lock().await;
         let mut buf = BytesMut::zeroed(limit);
-        match stream.read(&mut buf).await {
+        let mut stopping = self.stopping.subscribe();
+        let read = tokio::select! {
+            biased;
+            _ = stopping.wait_for(|stop| *stop) => return Err(Error::StreamClosed),
+            read = stream.read(&mut buf) => read,
+        };
+        match read {
             Ok(Some(n)) => {
                 self.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
                 buf.truncate(n);
@@ -262,6 +271,8 @@ impl RecvStream {
 
     /// Asks the peer to stop sending, with an application error code.
     pub async fn stop(&self, code: u32) -> Result<()> {
+        // A read under way holds the stream for as long as nothing arrives.
+        self.stopping.send_replace(true);
         let mut stream = self.inner.lock().await;
         let mapped = quinn::VarInt::from_u64(error_code::to_http(code))
             .map_err(|_| Error::Protocol("stream error code out of range".into()))?;

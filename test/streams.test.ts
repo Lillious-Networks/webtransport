@@ -463,3 +463,68 @@ describe("BYOB reads", () => {
     await reader.closed;
   });
 });
+
+describe("readTo", () => {
+  async function incoming() {
+    const { wt, session } = await pair();
+    const outgoing = await session.createUnidirectionalStream();
+    const writer = outgoing.getWriter();
+    await writer.write(new Uint8Array([1]));
+    const { value: stream } = await wt.incomingUnidirectionalStreams.getReader().read();
+    return { wt, writer, stream };
+  }
+
+  test("brings every byte in order, and resolves at the end", async () => {
+    const { wt, writer, stream } = await incoming();
+    const size = 300_000;
+    const got: number[] = [];
+    const read = stream.readTo((chunk: Uint8Array) => { for (const byte of chunk) got.push(byte); });
+    expect(stream.locked).toBe(true);
+    const sent = Uint8Array.from({ length: size }, (_, i) => i % 251);
+    for (let at = 0; at < size; at += 7_000) await writer.write(sent.subarray(at, at + 7_000));
+    await writer.close();
+    await read;
+    expect(got.length).toBe(size + 1);
+    expect(Buffer.compare(Buffer.from(got), Buffer.from([1, ...sent]))).toBe(0);
+    wt.close();
+  });
+
+  test("many streams at once each bring their own", async () => {
+    const all = await Promise.all(Array.from({ length: 12 }, incoming));
+    await Promise.all(all.map(async ({ wt, writer, stream }, i) => {
+      const got: number[] = [];
+      const read = stream.readTo((chunk: Uint8Array) => { got.push(...chunk); });
+      for (let n = 0; n < 20; n++) await writer.write(new Uint8Array([i, n]));
+      await writer.close();
+      await read;
+      expect(got).toEqual([1, ...Array.from({ length: 20 }, (_, n) => [i, n]).flat()]);
+      wt.close();
+    }));
+  });
+
+  test("rejects with the peer's code on a reset", async () => {
+    const { wt, writer, stream } = await incoming();
+    const read = stream.readTo(() => {}).then(() => null, (error: any) => error);
+    await writer.abort(new WebTransportError("gone", { streamErrorCode: 7 } as any));
+    const error = await read;
+    expect(error).toBeInstanceOf(WebTransportError);
+    expect(error.streamErrorCode).toBe(7);
+    wt.close();
+  });
+
+  test("what the callback throws rejects it, and the sender is told at once", async () => {
+    const { wt, writer, stream } = await incoming();
+    await expect(stream.readTo(() => { throw new Error("no more"); })).rejects.toThrow("no more");
+    const failed = Promise.race([writer.closed.then(() => "closed", () => "failed"), Bun.sleep(3000).then(() => "late")]);
+    for (let i = 0; i < 50; i++) { try { await writer.write(new Uint8Array(1000)); } catch { break; } await Bun.sleep(10); }
+    expect(await failed).toBe("failed");
+    wt.close();
+  });
+
+  test("a stream with a reader is refused", async () => {
+    const { wt, stream } = await incoming();
+    stream.getReader();
+    await expect(stream.readTo(() => {})).rejects.toBeInstanceOf(TypeError);
+    wt.close();
+  });
+});

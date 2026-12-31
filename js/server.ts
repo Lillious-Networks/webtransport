@@ -15,6 +15,7 @@ import {
   WebTransportReceiveStream,
   WebTransportSendStream,
 } from "./streams.ts";
+import { onceEnded } from "./endings.ts";
 import { makeIncomingStreams } from "./incoming.ts";
 import type { CreateStreamOptions } from "./index.ts";
 import type {
@@ -51,16 +52,10 @@ export class WebTransportServerSession {
     });
     this.#closed.catch(() => {});
 
-    nativeSession.closed().then(
-      (info) => {
-        this.#state = "closed";
-        this.#resolveClosed({ closeCode: info.closeCode, reason: info.reason });
-      },
-      () => {
-        this.#state = "closed";
-        this.#resolveClosed({ closeCode: 0, reason: "" });
-      },
-    );
+    onceEnded(nativeSession, (info) => {
+      this.#state = "closed";
+      this.#resolveClosed(info);
+    });
   }
 
   get datagrams(): WebTransportDatagramDuplexStream {

@@ -10,6 +10,7 @@ import {
   WebTransport,
   WebTransportError,
   generateSelfSigned,
+  sendDatagramsTo,
   serve,
 } from "../js/index.ts";
 
@@ -466,5 +467,50 @@ describe("sending from the transport's own threads", () => {
     wt.close({ closeCode: 0, reason: "" });
     await wt.closed;
     expect(() => wt.datagrams.sendQueued(new Uint8Array(4))).not.toThrow();
+  });
+});
+
+describe("sendDatagramsTo", () => {
+  test("each session gets its own datagrams, and a number of nobody gets none", async () => {
+    const pairs: Array<{ wt: WebTransport; session: any }> = [];
+    for (let i = 0; i < 6; i++) {
+      const wt = new WebTransport(url(), options());
+      await wt.ready;
+      pairs.push({ wt, session: await nextSession() });
+    }
+    const numbers = pairs.map(({ session }) => session.datagrams.sessionNumber);
+    expect(new Set(numbers).size).toBe(6);
+    expect(numbers).not.toContain(0);
+    // The same each time it is asked.
+    expect(pairs.map(({ session }) => session.datagrams.sessionNumber)).toEqual(numbers);
+
+    // To session i: a datagram of i + 1 bytes and one of 100, with one for nobody between.
+    const sessions: number[] = [], lengths: number[] = [], bytes: number[] = [];
+    const add = (number: number, length: number, value: number) => {
+      sessions.push(number);
+      lengths.push(length);
+      for (let i = 0; i < length; i++) bytes.push(value);
+    };
+    numbers.forEach((number, i) => {
+      add(number, i + 1, i);
+      add(4_000_000_000, 7, 99);
+      add(number, 100, 50 + i);
+    });
+    expect(sendDatagramsTo(new Uint32Array(sessions), new Uint32Array(lengths), new Uint8Array(bytes))).toBe(18);
+
+    for (const [i, { wt }] of pairs.entries()) {
+      const reader = wt.datagrams.readable.getReader();
+      const got = [(await reader.read()).value!, (await reader.read()).value!].map((d) => [d.length, d[0], d.at(-1)]);
+      expect(got.sort((a, b) => a[0]! - b[0]!)).toEqual([[i + 1, i, i], [100, 50 + i, 50 + i]]);
+      wt.close();
+    }
+  });
+
+  test("refuses lengths that do not fit the sessions or the bytes", () => {
+    const send = (sessions: number[], lengths: number[], size: number) => () =>
+      sendDatagramsTo(new Uint32Array(sessions), new Uint32Array(lengths), new Uint8Array(size));
+    expect(send([1, 2], [3], 3)).toThrow("one length for each session");
+    expect(send([1, 2], [3, 4], 6)).toThrow("more bytes than there are");
+    expect(send([], [], 0)()).toBe(0);
   });
 });
